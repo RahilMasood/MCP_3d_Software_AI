@@ -12,6 +12,7 @@ import traceback
 import os
 import shutil
 import zipfile
+import uuid
 from bpy.props import StringProperty, IntProperty, BoolProperty, EnumProperty
 import io
 from contextlib import redirect_stdout, suppress
@@ -31,6 +32,270 @@ RODIN_FREE_TRIAL_KEY = "k9TcfFoEhNd9cCPP2guHAHHHkctZHIRhZDywZ1euGUXwihbYLpOjQhof
 # Add User-Agent as required by Poly Haven API
 REQ_HEADERS = requests.utils.default_headers()
 REQ_HEADERS.update({"User-Agent": "blender-mcp"})
+
+# Chat backend configuration
+CHAT_BASE_URL = "http://127.0.0.1:8000"
+CHAT_AGENT_NAME = "agent"
+
+# Global variables for chat session management
+_user_id = None
+_session_id = None
+_last_debug_data = None  # Store last debug response for copy functionality
+
+def get_or_create_user_id():
+    """Generate or retrieve the user ID for this Blender session"""
+    global _user_id
+    if _user_id is None:
+        _user_id = str(uuid.uuid4())
+    return _user_id
+
+def get_or_create_session_id():
+    """Generate or retrieve the session ID for this chat session"""
+    global _session_id
+    if _session_id is None:
+        _session_id = str(uuid.uuid4())
+    return _session_id
+
+def reset_chat_session():
+    """Reset the chat session (generate new session ID)"""
+    global _session_id
+    _session_id = str(uuid.uuid4())
+    
+    # Try to create the new session on the backend
+    try:
+        result = create_chat_session()
+        if not result["success"]:
+            print(f"Warning: Failed to create new session on backend: {result['error']}")
+    except Exception as e:
+        print(f"Warning: Exception while creating new session: {str(e)}")
+
+def parse_sse_response(raw_response):
+    """Parse Server-Sent Events response to extract Claude's message"""
+    try:
+        if isinstance(raw_response, dict) and "raw_response" in raw_response:
+            sse_data = raw_response["raw_response"]
+        elif isinstance(raw_response, str):
+            sse_data = raw_response
+        else:
+            return "Could not parse response format"
+        
+        # Split by "data: " to get individual SSE events
+        events = sse_data.split("data: ")
+        
+        # Collect all text parts from all events
+        all_text_parts = []
+        
+        for event in events:
+            if event.strip():
+                try:
+                    # Parse the JSON data from each event
+                    event_data = json.loads(event.strip())
+                    
+                    # Extract content parts
+                    content = event_data.get("content", {})
+                    parts = content.get("parts", [])
+                    
+                    # Collect text from all parts
+                    for part in parts:
+                        if "text" in part:
+                            all_text_parts.append(part["text"])
+                            
+                except json.JSONDecodeError:
+                    # Skip malformed JSON events
+                    continue
+        
+        # Join all text parts to form the complete message
+        complete_message = "".join(all_text_parts)
+        
+        # Clean up the message (remove extra newlines, etc.)
+        complete_message = complete_message.strip()
+        
+        return complete_message if complete_message else "No readable text found in response"
+        
+    except Exception as e:
+        return f"Error parsing SSE response: {str(e)}"
+
+def save_debug_response_to_file(response_data, status_code, message_sent):
+    """Save the server response to a file for easy copying and analysis"""
+    try:
+        import tempfile
+        import datetime
+        
+        # Create a timestamp for the filename
+        timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        
+        # Create the debug file in the temp directory
+        debug_file_path = os.path.join(tempfile.gettempdir(), f"blender_mcp_debug_{timestamp}.txt")
+        
+        debug_content = f"""BLENDER MCP DEBUG LOG
+===================
+Timestamp: {datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+User Message: {message_sent}
+Status Code: {status_code}
+
+RAW SERVER RESPONSE:
+{json.dumps(response_data, indent=2, ensure_ascii=False)}
+
+END OF DEBUG LOG
+================
+"""
+        
+        with open(debug_file_path, 'w', encoding='utf-8') as f:
+            f.write(debug_content)
+            
+        return debug_file_path
+        
+    except Exception as e:
+        print(f"Failed to save debug file: {str(e)}")
+        return None
+
+def create_chat_session(app_name="agent"):
+    """Create a new chat session on the backend"""
+    try:
+        user_id = get_or_create_user_id()
+        session_id = get_or_create_session_id()
+        
+        # Construct the endpoint URL for creating a session using the correct format
+        endpoint = f"{CHAT_BASE_URL}/apps/{app_name}/users/{user_id}/sessions/{session_id}"
+        
+        # Prepare the request payload for session creation (may be empty or minimal)
+        payload = {}
+        
+        # Send POST request to create session
+        response = requests.post(
+            endpoint,
+            json=payload,
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": "blender-mcp-addon"
+            },
+            timeout=30
+        )
+        
+        if response.status_code in [200, 201]:
+            try:
+                # Try to parse JSON response
+                response_data = response.json() if response.text.strip() else {}
+                return {
+                    "success": True,
+                    "response": response_data,
+                    "status_code": response.status_code
+                }
+            except json.JSONDecodeError:
+                # If JSON parsing fails, return the raw text
+                return {
+                    "success": True,
+                    "response": {"raw_response": response.text},
+                    "status_code": response.status_code
+                }
+        else:
+            return {
+                "success": False,
+                "error": f"HTTP {response.status_code}: {response.text}",
+                "status_code": response.status_code
+            }
+            
+    except Exception as e:
+        return {
+            "success": False,
+            "error": f"Session creation error: {str(e)}",
+            "status_code": None
+        }
+
+def send_message_to_claude(message, app_name="agent"):
+    """Send a message to Claude via the backend API using the /run_sse endpoint"""
+    try:
+        user_id = get_or_create_user_id()
+        session_id = get_or_create_session_id()
+        
+        # First, try to create the session (in case it doesn't exist)
+        session_result = create_chat_session(app_name)
+        if not session_result["success"] and session_result["status_code"] not in [409, 400]:
+            # If session creation fails (and it's not because session already exists), return error
+            return {
+                "success": False,
+                "error": f"Failed to create session: {session_result['error']}",
+                "status_code": session_result["status_code"]
+            }
+        
+        # Construct the endpoint URL for the /run_sse endpoint
+        endpoint = f"{CHAT_BASE_URL}/run_sse"
+        
+        # Prepare the request payload according to the new format
+        payload = {
+            "appName": app_name,
+            "userId": user_id,
+            "sessionId": session_id,
+            "newMessage": {
+                "parts": [
+                    {
+                        "text": message
+                    }
+                ],
+                "role": "user"
+            },
+            "streaming": True,
+            "stateDelta": {}
+        }
+        
+        # Send POST request
+        response = requests.post(
+            endpoint,
+            json=payload,
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": "blender-mcp-addon"
+            },
+            timeout=30  # 30 second timeout
+        )
+        
+        if response.status_code == 200:
+            try:
+                # Try to parse JSON response
+                response_data = response.json() if response.text.strip() else {}
+                return {
+                    "success": True,
+                    "response": response_data,
+                    "status_code": response.status_code
+                }
+            except json.JSONDecodeError:
+                # If JSON parsing fails, return the raw text
+                return {
+                    "success": True,
+                    "response": {"raw_response": response.text},
+                    "status_code": response.status_code
+                }
+        else:
+            return {
+                "success": False,
+                "error": f"HTTP {response.status_code}: {response.text}",
+                "status_code": response.status_code
+            }
+            
+    except requests.exceptions.Timeout:
+        return {
+            "success": False,
+            "error": "Request timed out. Please check your connection to the Claude backend.",
+            "status_code": None
+        }
+    except requests.exceptions.ConnectionError:
+        return {
+            "success": False,
+            "error": f"Could not connect to Claude backend at {CHAT_BASE_URL}. Please ensure the backend is running.",
+            "status_code": None
+        }
+    except json.JSONDecodeError as e:
+        return {
+            "success": False,
+            "error": f"Invalid JSON response from server: {str(e)}",
+            "status_code": None
+        }
+    except Exception as e:
+        return {
+            "success": False,
+            "error": f"Unexpected error: {str(e)}",
+            "status_code": None
+        }
 
 class BlenderMCPServer:
     def __init__(self, host='localhost', port=9876):
@@ -1689,9 +1954,216 @@ class BlenderMCPServer:
             return {"error": f"Failed to download model: {str(e)}"}
     #endregion
 
+# Chat Message Operator
+class BLENDERMCP_OT_SendMessage(bpy.types.Operator):
+    bl_idname = "blendermcp.send_message"
+    bl_label = "Send Message"
+    bl_description = "Send a message to Claude"
+
+    def execute(self, context):
+        scene = context.scene
+        message = scene.blendermcp_chat_input.strip()
+        
+        if not message:
+            self.report({'WARNING'}, "Please enter a message")
+            return {'CANCELLED'}
+        
+        if not scene.blendermcp_server_running:
+            self.report({'WARNING'}, "Please connect to MCP server first")
+            return {'CANCELLED'}
+        
+        # Initialize chat history if it doesn't exist
+        if not hasattr(bpy.types, "blendermcp_chat_history"):
+            bpy.types.blendermcp_chat_history = []
+        
+        # Add user message to chat history
+        bpy.types.blendermcp_chat_history.append({
+            "sender": "user",
+            "message": message,
+            "timestamp": time.time()
+        })
+        
+        # Clear input immediately
+        scene.blendermcp_chat_input = ""
+        
+        # Force UI refresh to show user message
+        for area in context.screen.areas:
+            if area.type == 'VIEW_3D':
+                area.tag_redraw()
+        
+        # Send message to Claude backend
+        try:
+            result = send_message_to_claude(message)
+            
+            # Declare global variable at the start
+            global _last_debug_data
+            
+            if result["success"]:
+                # Extract Claude's response from the API response
+                claude_response = result.get("response", {})
+                
+                # Store debug data globally for copy functionality (but don't show in chat)
+                _last_debug_data = {
+                    "message_sent": message,
+                    "status_code": result.get('status_code', 'Unknown'),
+                    "response_data": claude_response
+                }
+                
+                # Handle different response formats
+                if isinstance(claude_response, dict):
+                    # First try to parse as SSE response
+                    claude_message = parse_sse_response(claude_response)
+                    
+                    # If SSE parsing didn't work, try other formats
+                    if claude_message.startswith("Error parsing SSE") or claude_message == "No readable text found in response":
+                        claude_message = claude_response.get("message", 
+                                                           claude_response.get("response", 
+                                                                             claude_response.get("content", 
+                                                                                               claude_response.get("text",
+                                                                                                                 "Response received from Claude"))))
+                elif isinstance(claude_response, str):
+                    claude_message = claude_response
+                else:
+                    claude_message = str(claude_response)
+                
+                # Add Claude's response to chat history (if we found actual content)
+                if claude_message and claude_message != "Response received from Claude":
+                    bpy.types.blendermcp_chat_history.append({
+                        "sender": "ai",
+                        "message": claude_message,
+                        "timestamp": time.time()
+                    })
+                
+                self.report({'INFO'}, "Message sent to Claude successfully")
+                
+            else:
+                # Store debug data for errors too
+                _last_debug_data = {
+                    "message_sent": message,
+                    "status_code": result.get('status_code', 'Unknown'),
+                    "response_data": {"error": result['error']}
+                }
+                
+                # Add error message to chat history with more details
+                error_msg = f"Error: {result['error']}\nStatus Code: {result.get('status_code', 'Unknown')}"
+                bpy.types.blendermcp_chat_history.append({
+                    "sender": "system",
+                    "message": error_msg,
+                    "timestamp": time.time()
+                })
+                
+                self.report({'ERROR'}, f"Failed to send message: {result['error']}")
+                
+        except Exception as e:
+            # Add exception message to chat history
+            error_msg = f"Unexpected error: {str(e)}"
+            bpy.types.blendermcp_chat_history.append({
+                "sender": "system",
+                "message": error_msg,
+                "timestamp": time.time()
+            })
+            
+            self.report({'ERROR'}, f"Unexpected error: {str(e)}")
+        
+        # Force UI refresh to show response
+        for area in context.screen.areas:
+            if area.type == 'VIEW_3D':
+                area.tag_redraw()
+        
+        return {'FINISHED'}
+
+class BLENDERMCP_OT_ClearChat(bpy.types.Operator):
+    bl_idname = "blendermcp.clear_chat"
+    bl_label = "Clear Chat"
+    bl_description = "Clear chat history"
+
+    def execute(self, context):
+        if hasattr(bpy.types, "blendermcp_chat_history"):
+            bpy.types.blendermcp_chat_history.clear()
+        
+        # Force UI refresh
+        for area in context.screen.areas:
+            if area.type == 'VIEW_3D':
+                area.tag_redraw()
+        
+        return {'FINISHED'}
+
+class BLENDERMCP_OT_ResetChatSession(bpy.types.Operator):
+    bl_idname = "blendermcp.reset_chat_session"
+    bl_label = "New Session"
+    bl_description = "Start a new chat session with Claude (generates new session ID)"
+
+    def execute(self, context):
+        # Reset the session ID
+        reset_chat_session()
+        
+        # Clear chat history
+        if hasattr(bpy.types, "blendermcp_chat_history"):
+            bpy.types.blendermcp_chat_history.clear()
+        
+        # Add a system message to indicate new session
+        if not hasattr(bpy.types, "blendermcp_chat_history"):
+            bpy.types.blendermcp_chat_history = []
+            
+        bpy.types.blendermcp_chat_history.append({
+            "sender": "system",
+            "message": "New chat session started",
+            "timestamp": time.time()
+        })
+        
+        self.report({'INFO'}, "New chat session started")
+        
+        # Force UI refresh
+        for area in context.screen.areas:
+            if area.type == 'VIEW_3D':
+                area.tag_redraw()
+        
+        return {'FINISHED'}
+
+class BLENDERMCP_OT_CopyDebugResponse(bpy.types.Operator):
+    bl_idname = "blendermcp.copy_debug_response"
+    bl_label = "Copy Debug Response"
+    bl_description = "Save the last server response to a file for easy copying"
+
+    def execute(self, context):
+        global _last_debug_data
+        
+        if _last_debug_data is None:
+            self.report({'WARNING'}, "No debug data available. Send a message first.")
+            return {'CANCELLED'}
+        
+        # Save debug response to file
+        debug_file_path = save_debug_response_to_file(
+            _last_debug_data["response_data"],
+            _last_debug_data["status_code"],
+            _last_debug_data["message_sent"]
+        )
+        
+        if debug_file_path:
+            self.report({'INFO'}, f"Debug response saved to: {debug_file_path}")
+            
+            # Also add a system message with the file path
+            if not hasattr(bpy.types, "blendermcp_chat_history"):
+                bpy.types.blendermcp_chat_history = []
+                
+            bpy.types.blendermcp_chat_history.append({
+                "sender": "system",
+                "message": f"Debug response saved to file: {debug_file_path}",
+                "timestamp": time.time()
+            })
+            
+            # Force UI refresh
+            for area in context.screen.areas:
+                if area.type == 'VIEW_3D':
+                    area.tag_redraw()
+        else:
+            self.report({'ERROR'}, "Failed to save debug response to file")
+        
+        return {'FINISHED'}
+
 # Blender UI Panel
 class BLENDERMCP_PT_Panel(bpy.types.Panel):
-    bl_label = "Blender MCP"
+    bl_label = "Blender MCP Chat"
     bl_idname = "BLENDERMCP_PT_Panel"
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
@@ -1701,24 +2173,148 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
         layout = self.layout
         scene = context.scene
 
-        layout.prop(scene, "blendermcp_port")
-        layout.prop(scene, "blendermcp_use_polyhaven", text="Use assets from Poly Haven")
-
-        layout.prop(scene, "blendermcp_use_hyper3d", text="Use Hyper3D Rodin 3D model generation")
-        if scene.blendermcp_use_hyper3d:
-            layout.prop(scene, "blendermcp_hyper3d_mode", text="Rodin Mode")
-            layout.prop(scene, "blendermcp_hyper3d_api_key", text="API Key")
-            layout.operator("blendermcp.set_hyper3d_free_trial_api_key", text="Set Free Trial API Key")
-
-        layout.prop(scene, "blendermcp_use_sketchfab", text="Use assets from Sketchfab")
-        if scene.blendermcp_use_sketchfab:
-            layout.prop(scene, "blendermcp_sketchfab_api_key", text="API Key")
-
+        # Connection Status
         if not scene.blendermcp_server_running:
-            layout.operator("blendermcp.start_server", text="Connect to MCP server")
+            box = layout.box()
+            box.label(text="Not Connected", icon='UNLINKED')
+            box.operator("blendermcp.start_server", text="Connect to Claude", icon='LINKED')
         else:
-            layout.operator("blendermcp.stop_server", text="Disconnect from MCP server")
-            layout.label(text=f"Running on port {scene.blendermcp_port}")
+            box = layout.box()
+            box.label(text=f"Connected (Port: {scene.blendermcp_port})", icon='LINKED')
+            box.operator("blendermcp.stop_server", text="Disconnect", icon='UNLINKED')
+
+        layout.separator()
+
+        # Chat Interface
+        chat_box = layout.box()
+        chat_box.label(text="Chat with Claude", icon='COMMUNITY')
+        
+        # Chat History
+        if hasattr(bpy.types, "blendermcp_chat_history") and bpy.types.blendermcp_chat_history:
+            history_box = chat_box.box()
+            history_box.label(text="Chat History:")
+            
+            # Show last 10 messages (excluding debug messages)
+            recent_messages = bpy.types.blendermcp_chat_history[-10:]
+            for msg in recent_messages:
+                # Skip system debug messages
+                if msg["sender"] == "system" and "[DEBUG]" in msg["message"]:
+                    continue
+                    
+                # Create a wider row for messages
+                row = history_box.row()
+                row.scale_y = 1.2  # Make rows taller
+                
+                if msg["sender"] == "user":
+                    # Use a column layout for longer messages
+                    col = row.column()
+                    col.label(text=f"You:", icon='USER')
+                    # Split long messages into multiple lines
+                    message_lines = msg['message'].split('\n')
+                    for line in message_lines:
+                        if len(line) > 60:  # Wrap long lines
+                            words = line.split(' ')
+                            current_line = ""
+                            for word in words:
+                                if len(current_line + word) > 60:
+                                    if current_line:
+                                        col.label(text=f"  {current_line}")
+                                        current_line = word
+                                    else:
+                                        col.label(text=f"  {word}")
+                                else:
+                                    current_line += (" " + word) if current_line else word
+                            if current_line:
+                                col.label(text=f"  {current_line}")
+                        else:
+                            col.label(text=f"  {line}")
+                            
+                elif msg["sender"] == "ai":
+                    # Use a column layout for Claude's responses
+                    col = row.column()
+                    col.label(text=f"Claude:", icon='COMMUNITY')
+                    # Split long messages into multiple lines
+                    message_lines = msg['message'].split('\n')
+                    for line in message_lines:
+                        if len(line) > 60:  # Wrap long lines
+                            words = line.split(' ')
+                            current_line = ""
+                            for word in words:
+                                if len(current_line + word) > 60:
+                                    if current_line:
+                                        col.label(text=f"  {current_line}")
+                                        current_line = word
+                                    else:
+                                        col.label(text=f"  {word}")
+                                else:
+                                    current_line += (" " + word) if current_line else word
+                            if current_line:
+                                col.label(text=f"  {current_line}")
+                        else:
+                            col.label(text=f"  {line}")
+                            
+                elif msg["sender"] == "system":
+                    # Show system messages (like session started, errors, etc.)
+                    col = row.column()
+                    col.label(text=f"System: {msg['message']}", icon='INFO')
+        else:
+            chat_box.label(text="No messages yet. Start a conversation!")
+
+        # Chat Input
+        input_row = chat_box.row()
+        input_row.prop(scene, "blendermcp_chat_input", text="")
+        
+        # Send and Clear buttons
+        button_row = chat_box.row()
+        # Enable/disable the send button based on whether there's input
+        if scene.blendermcp_chat_input.strip():
+            button_row.operator("blendermcp.send_message", text="Send", icon='FORWARD')
+        else:
+            send_row = button_row.row()
+            send_row.enabled = False
+            send_row.operator("blendermcp.send_message", text="Send", icon='FORWARD')
+        button_row.operator("blendermcp.reset_chat_session", text="New Session", icon='FILE_NEW')
+        button_row.operator("blendermcp.clear_chat", text="Clear", icon='TRASH')
+        
+        # Copy button row
+        copy_row = chat_box.row()
+        copy_row.operator("blendermcp.copy_debug_response", text="Copy Last Response to File", icon='COPYDOWN')
+
+        layout.separator()
+
+        # Settings (Collapsible)
+        settings_box = layout.box()
+        settings_header = settings_box.row()
+        settings_header.prop(scene, "blendermcp_show_settings", 
+                           icon="TRIA_DOWN" if scene.blendermcp_show_settings else "TRIA_RIGHT",
+                           icon_only=True, emboss=False)
+        settings_header.label(text="Settings", icon='PREFERENCES')
+
+        if scene.blendermcp_show_settings:
+            settings_content = settings_box.column()
+            
+            # Server Settings
+            server_box = settings_content.box()
+            server_box.label(text="Server Settings", icon='NETWORK_DRIVE')
+            server_box.prop(scene, "blendermcp_port")
+            
+            # Integration Settings
+            integrations_box = settings_content.box()
+            integrations_box.label(text="Integrations", icon='PLUGIN')
+            
+            integrations_box.prop(scene, "blendermcp_use_polyhaven", text="Use assets from Poly Haven")
+
+            integrations_box.prop(scene, "blendermcp_use_hyper3d", text="Use Hyper3D Rodin 3D model generation")
+            if scene.blendermcp_use_hyper3d:
+                hyper3d_box = integrations_box.box()
+                hyper3d_box.prop(scene, "blendermcp_hyper3d_mode", text="Rodin Mode")
+                hyper3d_box.prop(scene, "blendermcp_hyper3d_api_key", text="API Key")
+                hyper3d_box.operator("blendermcp.set_hyper3d_free_trial_api_key", text="Set Free Trial API Key")
+
+            integrations_box.prop(scene, "blendermcp_use_sketchfab", text="Use assets from Sketchfab")
+            if scene.blendermcp_use_sketchfab:
+                sketchfab_box = integrations_box.box()
+                sketchfab_box.prop(scene, "blendermcp_sketchfab_api_key", text="API Key")
 
 # Operator to set Hyper3D API Key
 class BLENDERMCP_OT_SetFreeTrialHyper3DAPIKey(bpy.types.Operator):
@@ -1825,10 +2421,27 @@ def register():
         default=""
     )
 
+    # Chat interface properties
+    bpy.types.Scene.blendermcp_chat_input = bpy.props.StringProperty(
+        name="Message",
+        description="Type your message to Claude here",
+        default=""
+    )
+
+    bpy.types.Scene.blendermcp_show_settings = bpy.props.BoolProperty(
+        name="Show Settings",
+        description="Show/hide settings panel",
+        default=False
+    )
+
     bpy.utils.register_class(BLENDERMCP_PT_Panel)
     bpy.utils.register_class(BLENDERMCP_OT_SetFreeTrialHyper3DAPIKey)
     bpy.utils.register_class(BLENDERMCP_OT_StartServer)
     bpy.utils.register_class(BLENDERMCP_OT_StopServer)
+    bpy.utils.register_class(BLENDERMCP_OT_SendMessage)
+    bpy.utils.register_class(BLENDERMCP_OT_ClearChat)
+    bpy.utils.register_class(BLENDERMCP_OT_ResetChatSession)
+    bpy.utils.register_class(BLENDERMCP_OT_CopyDebugResponse)
 
     print("BlenderMCP addon registered")
 
@@ -1838,10 +2451,18 @@ def unregister():
         bpy.types.blendermcp_server.stop()
         del bpy.types.blendermcp_server
 
+    # Clean up chat history
+    if hasattr(bpy.types, "blendermcp_chat_history"):
+        del bpy.types.blendermcp_chat_history
+
     bpy.utils.unregister_class(BLENDERMCP_PT_Panel)
     bpy.utils.unregister_class(BLENDERMCP_OT_SetFreeTrialHyper3DAPIKey)
     bpy.utils.unregister_class(BLENDERMCP_OT_StartServer)
     bpy.utils.unregister_class(BLENDERMCP_OT_StopServer)
+    bpy.utils.unregister_class(BLENDERMCP_OT_SendMessage)
+    bpy.utils.unregister_class(BLENDERMCP_OT_ClearChat)
+    bpy.utils.unregister_class(BLENDERMCP_OT_ResetChatSession)
+    bpy.utils.unregister_class(BLENDERMCP_OT_CopyDebugResponse)
 
     del bpy.types.Scene.blendermcp_port
     del bpy.types.Scene.blendermcp_server_running
@@ -1851,6 +2472,8 @@ def unregister():
     del bpy.types.Scene.blendermcp_hyper3d_api_key
     del bpy.types.Scene.blendermcp_use_sketchfab
     del bpy.types.Scene.blendermcp_sketchfab_api_key
+    del bpy.types.Scene.blendermcp_chat_input
+    del bpy.types.Scene.blendermcp_show_settings
 
     print("BlenderMCP addon unregistered")
 
